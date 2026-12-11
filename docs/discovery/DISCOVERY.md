@@ -5,6 +5,7 @@ Scope tokens: tmux/agents, zsh/bootstrap, zsh/prompt, zsh/linux, macos/apps
 
 ## Entries
 
+- D-20261210-03 | 2026-12-10 | [decision] | zsh/linux | Skipped the media autostart capture. `@linux` is uname-only, so it fires on all Linux profiles. Trigger stays machine-local | `files/.zsh/scripts/environment/bootstrap:254`
 - D-20261210-02 | 2026-12-10 | [decision] | zsh/linux | Media xfce boot starts Kodi first, Firefox ws 1, terminal main, then background-mounts md and raises the VeraCrypt dialog | `files/.zsh/env/media_linux_ubuntu_xfce:126`
 - D-20261210-01 | 2026-12-10 | [decision] | zsh/prompt | Kept `scan_timeout = 1000` in the shared starship config. Redteam: no-op on APFS, only ~1s slow-dir risk, suppression rejected | `files/.config/starship.toml:9`
 - D-20261116-02 | 2026-11-16 | [decision] | tmux/agents | Sidebar unfocus runs as synchronous in-tmux hooks that return to the last pane. Supersedes D-20261112-11 and its script | `files/.tmux.conf:300`
