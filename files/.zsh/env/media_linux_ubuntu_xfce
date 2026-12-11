@@ -19,6 +19,11 @@ export START="$HOME"
 
 ## Tools
 
+### Agent
+
+# Launch OpenCode with the Chief-Go orchestrator agent.
+alias lmc='opencode --agent chief-go'
+
 ### Snc
 
 #### Enable unison
@@ -37,26 +42,99 @@ source "$ZENV/common_linux"
 
 run_boot_tasks() {
   xfce4-power-manager &
-  /usr/bin/setxkbmap -option "caps:escape" &
+
+  # Map Caps Lock to Escape (XKB option caps:escape).
+  # xfsettingsd reverts a bare setxkbmap and, in "use system defaults" mode,
+  # reloads the stock keymap. So drive XFCE's own keyboard config, and set the
+  # full keymap (option alone updates only the description, not the compiled map).
+  xfconf-query -c keyboard-layout -p /Default/XkbDisable -n -t bool -s false 2>/dev/null \
+    || xfconf-query -c keyboard-layout -p /Default/XkbDisable -s false -t bool
+  xfconf-query -c keyboard-layout -p /Default/XkbLayout -n -t string -s us 2>/dev/null \
+    || xfconf-query -c keyboard-layout -p /Default/XkbLayout -s us -t string
+  xfconf-query -c keyboard-layout -p /Default/XkbModel -n -t string -s pc105 2>/dev/null \
+    || xfconf-query -c keyboard-layout -p /Default/XkbModel -s pc105 -t string
+  xfconf-query -c keyboard-layout -p /Default/XkbOptions/Group -n -t string -s caps:escape 2>/dev/null \
+    || xfconf-query -c keyboard-layout -p /Default/XkbOptions/Group -s caps:escape -t string
+  setxkbmap -layout us -model pc105 -option caps:escape &
 
   # Disable the inbuilt speaker
   pacmd unload-module module-switch-on-port-available
 
-  $ZSCRIPTS/connect/connect_persistently_vpn 60 "Calypso" &
-  $ZSCRIPTS/connect/connect_persistently_vnc 60 &
+  #$ZSCRIPTS/connect/connect_persistently_vpn 60 "Calypso" &
+  #$ZSCRIPTS/connect/connect_persistently_vnc 60 &
 
-  m_md
+  # Kodi is the foreground appliance: start it first so it claims the disk and
+  # fullscreen focus before anything else competes for them.
+  $ZSCRIPTS/environment/apps_keep_alive "kodi -fs" &
+
+  for ((i = 0; i < 240; i++)); do
+    wmctrl -lx 2>/dev/null | awk '$3 == "Kodi.Kodi" { f = 1 } END { exit !f }' && break
+    sleep 0.5
+  done
+  jumpapp kodi
+
+  # Firefox pre-warms on its own background workspace, out of Kodi's way.
+  # The terminal rides the MAIN workspace: maximized and parked behind Kodi so
+  # you can switch to it without leaving the main desktop. Focus returns to Kodi
+  # after each placement so Kodi stays foreground.
+  local ws_count
+  ws_count=$(wmctrl -d 2>/dev/null | wc -l)
+  if (( ws_count < 2 )); then
+    wmctrl -n 2
+  fi
+
+  prewarm_to_ws() {
+    local class="$1" ws="$2" i id
+    for ((i = 0; i < 240; i++)); do
+      id=$(wmctrl -lx 2>/dev/null | awk -v c="$class" '$3 == c { print $1; exit }')
+      if [[ -n $id ]]; then
+        wmctrl -i -r "$id" -t "$ws"
+        jumpapp kodi
+        return 0
+      fi
+      sleep 0.5
+    done
+  }
 
   $ZSCRIPTS/environment/apps_keep_alive "firefox" &
   $ZSCRIPTS/environment/apps_keep_alive "xfce4-terminal --maximize" &
-  $ZSCRIPTS/environment/apps_keep_alive "kodi -fs" &
+  prewarm_to_ws "Navigator.firefox" 1 &
+  local pid_firefox=$!
 
-  until [[ `wmctrl -l` =~ "Mozilla Firefox" ]]; do
-    sleep 2
+  # Wait for the terminal to map on the main workspace, force a maximized window
+  # (not fullscreen), then hand focus back to Kodi so Kodi stays foreground.
+  local i wid
+  for ((i = 0; i < 240; i++)); do
+    wid=$(wmctrl -lx 2>/dev/null | awk '$3 == "xfce4-terminal.Xfce4-terminal" { print $1; exit }')
+    if [[ -n $wid ]]; then
+      wmctrl -i -r "$wid" -b add,maximized_vert,maximized_horz
+      break
+    fi
+    sleep 0.5
   done
-
   jumpapp kodi
+  wait "$pid_firefox"
+  jumpapp kodi
+
+  # Mount the encrypted md drive last, off the Kodi critical path. Kodi is
+  # already up and focused, so boot no longer stalls on the VeraCrypt password.
+  # The helper launches the VeraCrypt GUI and silently skips when the drive is
+  # absent or already mounted. We raise its dialog above Kodi's fullscreen
+  # window and leave it there for the user; no jumpapp follows, so the prompt
+  # keeps focus until the password is entered.
+  if [[ -b /dev/disk/by-partuuid/$uuid_md && -z "$(ls -A "$MD" 2>/dev/null)" ]]; then
+    { m_md >/dev/null 2>&1; } &
+    local vi
+    for ((i = 0; i < 60; i++)); do
+      vi=$(wmctrl -lx 2>/dev/null | awk 'tolower($3) ~ /veracrypt/ { print $1; exit }')
+      if [[ -n $vi ]]; then
+        wmctrl -i -a "$vi" 2>/dev/null
+        wmctrl -i -r "$vi" -b add,above 2>/dev/null
+        break
+      fi
+      sleep 0.25
+    done
+  fi
 
   rm -f "$HOME/.xsession-errors"
 }
-

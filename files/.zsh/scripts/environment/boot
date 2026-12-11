@@ -29,7 +29,7 @@ main() {
   local env_name="$(head -n 1 ~/.env_name)"
 
   . "$HOME/.zsh/env/common"
-  . "$HOME/.zsh/tools/drives"
+  [[ -f "$HOME/.zsh/tools/drives" ]] && . "$HOME/.zsh/tools/drives"
   . "$ZENV/$env_name"
 
   delay_for_ui 0.5

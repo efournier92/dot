@@ -1,10 +1,12 @@
 # Discovery
 
 One line per finding, decision, assumption, trap, question, or outcome. Newest first. Evidence required.
-Scope tokens: tmux/agents, zsh/bootstrap, zsh/prompt, macos/apps
+Scope tokens: tmux/agents, zsh/bootstrap, zsh/prompt, zsh/linux, macos/apps
 
 ## Entries
 
+- D-20261210-02 | 2026-12-10 | [decision] | zsh/linux | Media xfce boot starts Kodi first, Firefox ws 1, terminal main, then background-mounts md and raises the VeraCrypt dialog | `files/.zsh/env/media_linux_ubuntu_xfce:126`
+- D-20261210-01 | 2026-12-10 | [decision] | zsh/prompt | Kept `scan_timeout = 1000` in the shared starship config. Redteam: no-op on APFS, only ~1s slow-dir risk, suppression rejected | `files/.config/starship.toml:9`
 - D-20261116-02 | 2026-11-16 | [decision] | tmux/agents | Sidebar unfocus runs as synchronous in-tmux hooks that return to the last pane. Supersedes D-20261112-11 and its script | `files/.tmux.conf:300`
 - D-20261116-01 | 2026-11-16 | [decision] | tmux/agents | Sidebar open or closed is per session, read from the panes. Alt+backslash opens and focuses it, Alt+pipe toggles it, new windows follow | `files/.zsh/scripts/environment/tmux_sidebar_session`
 - D-20261113-02 | 2026-11-13 | [decision] | tmux/agents | Dropped Option+J/K/L session cycling. The sesh picker on Option+Space is the only session switch, freeing keys for the agent sidebar toggle | files/.tmux.conf:242

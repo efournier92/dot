@@ -6,6 +6,10 @@ format = """
 $hostname$directory$fill$git_branch$git_status$git_metrics$git_state$ruby$nodejs$python$cmd_duration$sudo$jobs$status
 $character"""
 
+# Allow the cold-boot directory scan enough headroom. At the 30 ms default the
+# first prompt during boot can time out on HDD I/O and log a warning.
+scan_timeout = 1000
+
 [fill]
 symbol = ' '
 

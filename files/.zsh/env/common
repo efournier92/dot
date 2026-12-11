@@ -9,6 +9,11 @@
 
 ## Environment
 
+### User Binaries
+
+# Must precede the Starship check below so a user-local install is found.
+export PATH="$HOME/.local/bin:$PATH"
+
 ### Env File
 
 #### Read the 1st line of the file to get the environment name
@@ -32,6 +37,10 @@ export ZSCRIPTS="$ZZSH/scripts"
 #### Zsh plugins directory
 
 export ZPLUGS="$ZZSH/plugins"
+
+#### Zsh tools directory (local, untracked helper scripts)
+
+export ZTOOLS="$ZZSH/tools"
 
 #### Zsh files scripts directory
 
