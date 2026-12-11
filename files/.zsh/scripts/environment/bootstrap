@@ -2,7 +2,7 @@
 # bootstrap.zsh — install files from docs/installer/manifest into $HOME.
 emulate -L zsh
 setopt no_unset no_extended_glob no_sh_word_split
-VERSION="2026-11-15.1"
+VERSION="2026-12-10.1"
 if [[ -z "$HOME" ]]; then
   print -P "%F{red}[x]%f HOME is not set — cannot determine target paths" >&2
   exit 1
@@ -13,6 +13,7 @@ DOTFILES_DIR="${DOTFILES_DIR:-${0:A:h:h:h:h:h}}"
 _set_paths() {
   DOTFILES_SRC="$DOTFILES_DIR/files"
   MANIFEST_FILE="$DOTFILES_DIR/docs/installer/manifest"
+  LINK_TARGET="$DOTFILES_SRC/.zsh/scripts/environment/bootstrap"
 }
 _set_paths
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/dot"
@@ -23,9 +24,10 @@ ARCHIVE_DIR="$ARCHIVE_ROOT/$(date +%F)"
 ENTRYPOINT="$HOME/.zsh/scripts/environment/bootstrap"
 ENTRYPOINT_REL=".zsh/scripts/environment/bootstrap"
 typeset -a PERSONAL_ENV_PROFILES=( primary_macos primary_common )
-typeset -gi APPLY=0 YES=0 DOCTOR=0 HELP=0
-typeset -g ENV_NAME_ARG="" ENV_NAME="" OS=""
-typeset -gA EXPECTED PREV EXPECTED_LC ANN
+typeset -gi APPLY=0 YES=0 DOCTOR=0 HELP=0 OVERWRITE_LOCAL=0 ARCHIVE_PRUNE=0
+typeset -g ENV_NAME_ARG="" ENV_NAME="" OS="" ARCHIVE_PRUNE_DAYS="" ARCHIVE_LAST="" ARCHIVE_REUSED=0
+typeset -gA EXPECTED PREV PREV_STATUS EXPECTED_LC ANN PLAN_ACTION
+typeset -gA PLAN_STATUS
 typeset -ga MOUNTS FORBIDDEN ANN_UNKNOWN
 log_info() { print -P "%F{cyan}[*]%f $1"; }
 log_ok()   { print -P "%F{green}[+]%f $1"; }
@@ -33,15 +35,25 @@ log_warn() { print -P "%F{yellow}[!]%f $1" >&2; }
 log_err()  { print -P "%F{red}[x]%f $1" >&2; }
 usage() {
   cat <<'EOF'
-Usage: bootstrap [--dry-run|--apply] [--yes] [--env-name NAME] [--repo PATH] [doctor] [--help]
+Usage: bootstrap [apply|dry-run] [--yes] [--overwrite-local] [--env-name NAME] [--repo PATH]
+       bootstrap doctor
+       bootstrap archive-prune --older-than DAYS [--apply] [--yes]
 Install the dotfiles named in docs/installer/manifest into $HOME.
+
+Verbs:
+  apply              Write changes (same as --apply)
+  dry-run            Show changes; write nothing (same as --dry-run, default)
+  doctor             Report drift without writing anything
+  archive-prune      Remove dated archive dirs older than DAYS
 
 Options:
   --dry-run          Show what would change; write nothing (default)
   --apply            Write changes
   --yes              Non-interactive; required for --apply off a TTY
+  --overwrite-local  Replace locally edited managed files instead of keeping them
   --env-name NAME    Select the zsh env profile without the menu
   --repo PATH        Use PATH as the dotfiles repo root
+  --older-than DAYS  archive-prune age threshold in whole days (required)
   --doctor           Report drift without writing anything
   --help             Show this help
 EOF
@@ -49,14 +61,18 @@ EOF
 parse_args() {
   while (( $# )); do
     case "$1" in
-      --dry-run) APPLY=0 ;;
-      --apply) APPLY=1 ;;
+      --dry-run|dry-run) APPLY=0 ;;
+      --apply|apply) APPLY=1 ;;
       --yes) YES=1 ;;
+      --overwrite-local) OVERWRITE_LOCAL=1 ;;
       --env-name) (( $# >= 2 )) || { usage >&2; exit 2; }; ENV_NAME_ARG="$2"; shift ;;
       --env-name=*) ENV_NAME_ARG="${1#*=}" ;;
       --repo) (( $# >= 2 )) || { usage >&2; exit 2; }; DOTFILES_DIR="${2:A}"; _set_paths; shift ;;
       --repo=*) DOTFILES_DIR="${${1#*=}:A}"; _set_paths ;;
       --doctor|doctor) DOCTOR=1 ;;
+      archive-prune) ARCHIVE_PRUNE=1 ;;
+      --older-than) (( $# >= 2 )) || { usage >&2; exit 2; }; ARCHIVE_PRUNE_DAYS="$2"; shift ;;
+      --older-than=*) ARCHIVE_PRUNE_DAYS="${1#*=}" ;;
       --help|-h) HELP=1 ;;
       *) usage >&2; exit 2 ;;
     esac
@@ -122,7 +138,10 @@ _seed_env_file() {
   log_ok "seeded ~/.env_name ($ENV_NAME)"
 }
 setup_forbidden() {
-  MOUNTS=(); FORBIDDEN=("$HOME/mnt" "$HOME/Library" "$HOME/.Trash" "$HOME/.dotfiles.bak" "$ARCHIVE_ROOT")
+  MOUNTS=(); FORBIDDEN=("$HOME/mnt" "$HOME/Library" "$HOME/.Trash" "$HOME/.dotfiles.bak" "$ARCHIVE_ROOT"
+    "$HOME/.ssh" "$HOME/.gnupg" "$HOME/.aws" "$HOME/.kube" "$HOME/.config/gh"
+    "$HOME/.local/share/keyrings" "$HOME/Documents" "$HOME/Desktop" "$HOME/Downloads"
+    "$HOME/Pictures" "$HOME/Movies" "$HOME/Music" "$HOME/Public" "$HOME/bin")
   local mp
   while IFS= read -r mp; do
     [[ -n "$mp" ]] || continue
@@ -184,17 +203,38 @@ _archive_path() {
 }
 _archive_move() {
   local rel="$1" src="$HOME/$1" dst
+  ARCHIVE_LAST=""; ARCHIVE_REUSED=0
   dst="$(_archive_path "$rel")"
   _assert_archive "$dst" || return 1
   mkdir -p "${dst:h}" || { log_err "cannot create archive dir: ${dst:h}"; return 1; }
   mv -- "$src" "$dst" || { log_err "archive move failed: $rel"; return 1; }
+  ARCHIVE_LAST="$dst"
 }
 _archive_copy() {
-  local rel="$1" src="$HOME/$1" dst
+  local rel="$1" src="$HOME/$1" dst want_sha d a idx_sha idx_path idx_rel
+  ARCHIVE_LAST=""; ARCHIVE_REUSED=0
+  want_sha="$(_hash_file "$src")"
+  if [[ -f "$ARCHIVE_ROOT/index.tsv" ]]; then
+    while IFS=$'\t' read -r d a idx_sha idx_path idx_rel; do
+      [[ "$idx_sha" == "$want_sha" && -n "$idx_path" && "$idx_path" != "-" ]] || continue
+      [[ -e "$ARCHIVE_ROOT/$idx_path" ]] || continue
+      ARCHIVE_LAST="$ARCHIVE_ROOT/$idx_path"; ARCHIVE_REUSED=1
+      log_info "already archived $rel as $idx_path"
+      return 0
+    done < "$ARCHIVE_ROOT/index.tsv"
+  fi
   dst="$(_archive_path "$rel")"
   _assert_archive "$dst" || return 1
   mkdir -p "${dst:h}" || { log_err "cannot create archive dir: ${dst:h}"; return 1; }
   cp -pP "$src" "$dst" || { log_err "archive copy failed: $rel"; return 1; }
+  ARCHIVE_LAST="$dst"
+}
+# F5 run log: reuse is recorded in run.log only; the index already has the copy.
+_run_log() { (( APPLY )) && print -r -- "$1"$'\t'"$2"$'\t'"$3"$'\t'"$4" >> "$ARCHIVE_DIR/run.log"; }
+_log_action() {
+  (( APPLY )) || return 0
+  print -r -- "${ARCHIVE_DIR:t}"$'\t'"$1"$'\t'"$2"$'\t'"$3"$'\t'"$4" >> "$ARCHIVE_ROOT/index.tsv"
+  _run_log "$1" "$2" "$3" "$4"
 }
 _entry_ok() {
   local rel="$1" annset="$2" tok osann="" b
@@ -256,13 +296,17 @@ load_manifest() {
   done < "$file"
 }
 _load_prev() {
-  PREV=()
+  PREV=(); PREV_STATUS=()
   [[ -f "$INSTALLED" ]] || return 0
-  local line h r
+  local line h rest r st
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ "$line" == *$'\t'* ]] || continue
-    h="${line%%$'\t'*}"; r="${line#*$'\t'}"
-    [[ -n "$h" && -n "$r" ]] && PREV[$r]="$h"
+    h="${line%%$'\t'*}"; rest="${line#*$'\t'}"
+    r="${rest%%$'\t'*}"; st=""
+    [[ "$rest" == *$'\t'* ]] && st="${rest#*$'\t'}"
+    [[ -n "$h" && -n "$r" ]] || continue
+    PREV[$r]="$h"
+    PREV_STATUS[$r]="${st:-managed}"
   done < "$INSTALLED"
 }
 _load_plan() {
@@ -276,13 +320,84 @@ _load_plan() {
   for k in ${(k)EXPECTED}; do EXPECTED_LC[${k:l}]="$k"; done
   _load_prev
 }
+# Classify every EXPECTED entry and prune candidate without writing.
+# minimalist: any local divergence from the recorded hash is a conflict, held
+# by default; --overwrite-local is the only way to replace it
+_build_plan() {
+  PLAN_ACTION=(); PLAN_STATUS=()
+  local rel src abs want prev st a alias
+  for rel in ${(ok)EXPECTED}; do
+    src="${EXPECTED[$rel]}"; abs="$HOME/$rel"
+    if [[ "$src" == '@symlink' ]]; then
+      want="$(_hash_file "$LINK_TARGET")"
+      if [[ -L "$abs" && "$(readlink "$abs")" == "$LINK_TARGET" ]]; then a=same
+      elif [[ -e "$abs" || -L "$abs" ]]; then a=update
+      else a=install; fi
+    else
+      want="$(_hash_file "$DOTFILES_SRC/$src")"
+      prev="${PREV[$rel]:-}"; st="${PREV_STATUS[$rel]:-managed}"
+      if [[ ! -f "$abs" ]]; then a=install
+      elif [[ "$(_hash_file "$abs")" == "$want" ]]; then a=same
+      elif [[ "$st" == local ]]; then
+        if (( OVERWRITE_LOCAL )); then a=update; else a=local; fi
+      elif [[ -n "$prev" && "$(_hash_file "$abs")" != "$prev" ]]; then
+        if (( OVERWRITE_LOCAL )); then a=update
+        else a=conflict; fi
+      elif [[ -n "$prev" ]]; then a=update
+      else a=adopt; fi
+    fi
+    PLAN_ACTION[$rel]="$a"
+    case "$a" in
+      conflict|local) PLAN_STATUS[$rel]=local ;;
+      *) PLAN_STATUS[$rel]=managed ;;
+    esac
+  done
+  for rel in ${(ok)PREV}; do
+    [[ -n "${EXPECTED[$rel]:-}" ]] && continue
+    alias="${EXPECTED_LC[${rel:l}]:-}"
+    [[ -n "$alias" && "$alias" != "$rel" ]] && continue
+    [[ "${PREV_STATUS[$rel]:-managed}" == local ]] && continue
+    abs="$HOME/$rel"
+    [[ -f "$abs" || -L "$abs" ]] || continue
+    if [[ "$(_hash_file "$abs")" == "${PREV[$rel]}" ]]; then
+      PLAN_ACTION[$rel]=prune; PLAN_STATUS[$rel]=managed
+    fi
+  done
+}
+_print_plan() {
+  local rel a
+  local -i ins=0 adopt=0 upd=0 conf=0 pru=0 same=0
+  for rel in ${(k)PLAN_ACTION}; do
+    case "${PLAN_ACTION[$rel]}" in
+      install) (( ins++ )) ;; adopt) (( adopt++ )) ;; update) (( upd++ )) ;;
+      conflict) (( conf++ )) ;; prune) (( pru++ )) ;; same) (( same++ )) ;;
+      local) (( same++ )) ;;
+    esac
+  done
+  log_info "plan: $ins install, $adopt adopt, $upd update, $conf conflict, $pru prune, $same unchanged"
+  for rel in ${(ok)PLAN_ACTION}; do
+    a="${PLAN_ACTION[$rel]}"
+    case "$a" in
+      same|local) continue ;;
+      conflict) log_info "  conflict $rel (local edits kept, use --overwrite-local)" ;;
+      *) log_info "  $a $rel" ;;
+    esac
+  done
+}
+_confirm() {
+  local reply="" prompt="${1:-Apply these changes? [y/N] }"
+  (( APPLY && ! YES )) || return 0
+  [[ -t 0 ]] || { log_err "not a TTY: pass --yes (or --dry-run)"; return 2; }
+  print -n "$prompt"
+  read -r reply || reply=""
+  [[ "$reply" == [yY] ]] || { log_err "aborted by user"; return 1; }
+  return 0
+}
 install_dotfiles() {
-  local rel src abs want action final srp alias
+  local rel src abs want action final srp alias prev oldsha arcrel st rc
   local -i ins=0 upd=0 same=0 pruned=0 kept=0
   local -a new_lines
-  local link_target="$DOTFILES_SRC/.zsh/scripts/environment/bootstrap"
   _load_plan || return 1
-  _seed_env_file || return 1
   log_info "dotfiles: $DOTFILES_DIR (os=$OS, env=${ENV_NAME:-none})"
   (( APPLY )) || log_info "dry-run: no files will be written"
   # Validate every destination and source before the first write, so a bad
@@ -299,41 +414,71 @@ install_dotfiles() {
         || { log_err "manifest src invalid or missing: $src"; return 1; }
     fi
     [[ -d "$HOME/$rel" ]] && { log_err "destination exists and is a directory: $rel"; return 1; }
+    if [[ ( -e "$HOME/$rel" || -L "$HOME/$rel" ) && ! -f "$HOME/$rel" && ! -L "$HOME/$rel" ]]; then
+      log_err "refusing to write $rel: not a regular file or symlink"; return 1
+    fi
   done
   for rel in ${(ok)PREV}; do [[ -n "${EXPECTED[$rel]:-}" ]] || _assert_dest "$HOME/$rel" "$rel" || return 1; done
+  _build_plan
+  _print_plan
+  _confirm; rc=$?; (( rc )) && return $rc
+  _seed_env_file || return 1
   if (( APPLY )); then
-    if [[ -L "$ARCHIVE_ROOT" ]]; then log_err "archive root is a symlink: $ARCHIVE_ROOT"; return 1; fi
-    if [[ -e "$ARCHIVE_ROOT" && ! -d "$ARCHIVE_ROOT" ]]; then log_err "archive root is not a directory: $ARCHIVE_ROOT"; return 1; fi
-    mkdir -p "$ARCHIVE_ROOT" "$ARCHIVE_DIR" || { log_err "cannot create archive: $ARCHIVE_DIR"; return 1; }
-    chmod 700 "$ARCHIVE_ROOT" "$ARCHIVE_DIR" || { log_err "cannot chmod archive: $ARCHIVE_ROOT"; return 1; }
+    local needs_archive=0
+    for rel in ${(k)PLAN_ACTION}; do
+      case "${PLAN_ACTION[$rel]}" in
+        same|local) ;;
+        *) needs_archive=1; break ;;
+      esac
+    done
+    if (( needs_archive )); then
+      if [[ -L "$ARCHIVE_ROOT" ]]; then log_err "archive root is a symlink: $ARCHIVE_ROOT"; return 1; fi
+      if [[ -e "$ARCHIVE_ROOT" && ! -d "$ARCHIVE_ROOT" ]]; then log_err "archive root is not a directory: $ARCHIVE_ROOT"; return 1; fi
+      mkdir -p "$ARCHIVE_ROOT" "$ARCHIVE_DIR" || { log_err "cannot create archive: $ARCHIVE_DIR"; return 1; }
+      chmod 700 "$ARCHIVE_ROOT" "$ARCHIVE_DIR" || { log_err "cannot chmod archive: $ARCHIVE_ROOT"; return 1; }
+    fi
   fi
   for rel in ${(ok)EXPECTED}; do
     src="${EXPECTED[$rel]}"
     abs="$HOME/$rel"
-    if [[ "$src" == '@symlink' ]]; then
-      _assert_dest "$abs" "$rel" nores || return 1
-      want="$(_hash_file "$link_target")"
-      if [[ -L "$abs" && "$(readlink "$abs")" == "$link_target" ]]; then action=same
-      elif [[ -e "$abs" || -L "$abs" ]]; then action=update
-      else action=install; fi
-    else
-      _assert_dest "$abs" "$rel" || return 1
-      want="$(_hash_file "$DOTFILES_SRC/$src")"
-      if [[ ! -f "$abs" ]]; then action=install
-      elif [[ "$(_hash_file "$abs")" == "$want" ]]; then action=same
-      else action=update; fi
-    fi
+    action="${PLAN_ACTION[$rel]}"
+    st="${PLAN_STATUS[$rel]:-managed}"
+    if [[ "$src" == '@symlink' ]]; then want="$(_hash_file "$LINK_TARGET")"
+    else want="$(_hash_file "$DOTFILES_SRC/$src")"; fi
     case "$action" in
       same) (( same++ )); final="$want" ;;
-      *)
+      local)
+        final="$(_hash_file "$abs")"; (( kept++ ))
+        log_warn "kept local $rel (use --overwrite-local to replace)"
+        ;;
+      conflict)
+        final="$(_hash_file "$abs")"; (( kept++ ))
+        if (( APPLY )); then
+          oldsha="$(_hash_file "$abs")"
+          _archive_copy "$rel" || return 1
+          arcrel="${ARCHIVE_LAST#$ARCHIVE_ROOT/}"
+          if (( ARCHIVE_REUSED )); then _run_log conflict "$oldsha" "$arcrel" "$rel"
+          else log_ok "archived $rel"; _log_action conflict "$oldsha" "$arcrel" "$rel"; fi
+        else
+          log_info "would archive $rel"
+        fi
+        log_warn "kept local $rel"
+        ;;
+      install|adopt|update)
         if (( APPLY )); then
           mkdir -p "${abs:h}" || { log_err "cannot create ${abs:h}"; return 1; }
-          if [[ "$action" == update ]]; then
+          if [[ "$action" == update || "$action" == adopt ]]; then
+            oldsha="$(_hash_file "$abs")"
             _archive_copy "$rel" || return 1
-            log_ok "archived $rel"
+            arcrel="${ARCHIVE_LAST#$ARCHIVE_ROOT/}"
+            if (( ARCHIVE_REUSED )); then _run_log "$action" "$oldsha" "$arcrel" "$rel"
+            else log_ok "archived $rel"; _log_action "$action" "$oldsha" "$arcrel" "$rel"; fi
+            [[ "$action" == adopt ]] && log_ok "adopted $rel"
+          else
+            _log_action install - - "$rel"
           fi
           if [[ "$src" == '@symlink' ]]; then
-            ln -sfn "$link_target" "$abs" || { log_err "symlink failed: $rel"; return 1; }
+            ln -sfn "$LINK_TARGET" "$abs" || { log_err "symlink failed: $rel"; return 1; }
           else
             local tmp="$abs.tmp.$$"
             rsync -a --one-file-system "$DOTFILES_SRC/$src" "$tmp" \
@@ -341,16 +486,23 @@ install_dotfiles() {
             mv -f "$tmp" "$abs" || { rm -f "$tmp"; log_err "write failed: $rel"; return 1; }
           fi
           final="$(_hash_file "$abs")"
-          if [[ "$action" == install ]]; then (( ins++ )); log_ok "installed $rel"
-          else (( upd++ )); log_ok "updated $rel"; fi
+          case "$action" in
+            install) (( ins++ )); log_ok "installed $rel" ;;
+            adopt) (( ins++ )) ;;
+            update) (( upd++ )); log_ok "updated $rel" ;;
+          esac
         else
           final="$want"
-          if [[ "$action" == install ]]; then (( ins++ )); log_info "would install $rel"
-          else (( upd++ )); log_info "would archive $rel"; log_info "would update $rel"; fi
+          case "$action" in
+            install) (( ins++ )); log_info "would install $rel" ;;
+            adopt) (( ins++ )); log_info "would archive $rel"; log_info "would install $rel" ;;
+            update) (( upd++ )); log_info "would archive $rel"; log_info "would update $rel" ;;
+          esac
         fi
         ;;
     esac
-    new_lines+=("$final"$'\t'"$rel")
+    if [[ "$st" == local ]]; then new_lines+=("$final"$'\t'"$rel"$'\t'local)
+    else new_lines+=("$final"$'\t'"$rel"); fi
   done
   for rel in ${(ok)PREV}; do
     [[ -n "${EXPECTED[$rel]:-}" ]] && continue
@@ -365,13 +517,20 @@ install_dotfiles() {
       fi
       continue
     fi
+    if [[ "${PREV_STATUS[$rel]:-managed}" == local ]]; then
+      log_info "kept local $rel (unmanaged)"
+      continue
+    fi
     abs="$HOME/$rel"
     _assert_dest "$abs" "$rel" || return 1
     [[ -f "$abs" || -L "$abs" ]] || continue
     if [[ "$(_hash_file "$abs")" == "${PREV[$rel]}" ]]; then
       if (( APPLY )); then
+        oldsha="${PREV[$rel]}"
         _archive_move "$rel" || return 1
+        arcrel="${ARCHIVE_LAST#$ARCHIVE_ROOT/}"
         log_ok "archived $rel"
+        _log_action prune "$oldsha" "$arcrel" "$rel"
         log_ok "pruned $rel"
       else
         log_info "would archive $rel"
@@ -414,6 +573,9 @@ _doctor() {
   fi
   for rel in ${(ok)EXPECTED}; do
     [[ "$rel" == "$ENTRYPOINT_REL" ]] && continue
+    if [[ "${PREV_STATUS[$rel]:-managed}" == local ]]; then
+      print -r -- "doctor: local override $rel"; continue
+    fi
     abs="$HOME/$rel"
     if [[ ! -f "$abs" ]]; then
       print -r -- "doctor: missing $rel"; drift=1; (( missing++ )); continue
@@ -424,6 +586,7 @@ _doctor() {
   done
   for rel in ${(ok)PREV}; do
     [[ -n "${EXPECTED[$rel]:-}" ]] && continue
+    [[ "${PREV_STATUS[$rel]:-managed}" == local ]] && continue
     abs="$HOME/$rel"
     if [[ -f "$abs" && "$(_hash_file "$abs")" == "${PREV[$rel]}" ]]; then
       print -r -- "doctor: would prune $rel"; drift=1; (( prune++ ))
@@ -470,7 +633,32 @@ _acquire_lock() {
   # the zsh-native way to hold the lock for the whole run
   zshexit_functions+=(_release_lock)
 }
+_archive_prune() {
+  local days="$ARCHIVE_PRUNE_DAYS" d base today
+  local -i removed=0
+  [[ "$days" == <-> ]] || { log_err "archive-prune: --older-than <days> is required"; return 2; }
+  [[ -L "$ARCHIVE_ROOT" ]] && { log_err "archive-prune: archive root is a symlink: $ARCHIVE_ROOT"; return 1; }
+  [[ -d "$ARCHIVE_ROOT" ]] || { log_err "archive-prune: archive root missing: $ARCHIVE_ROOT"; return 1; }
+  _confirm "Remove these archive dirs? [y/N] " || return $?
+  if (( APPLY )); then _acquire_lock || return 1; fi
+  today="$(date +%F)"
+  while IFS= read -r d; do
+    base="${d:t}"
+    [[ "$base" == [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] ]] || continue
+    [[ "$base" == "$today" ]] && continue
+    if (( APPLY )); then
+      rm -rf -- "$d" || { log_err "archive-prune: cannot remove $d"; return 1; }
+      log_ok "removed $d"
+    else
+      log_info "would remove $d"
+    fi
+    (( removed++ ))
+  done < <(find "$ARCHIVE_ROOT" -mindepth 1 -maxdepth 1 -type d -mtime +"$days" 2>/dev/null)
+  if (( APPLY )); then log_ok "archive-prune: $removed removed"
+  else log_info "archive-prune: $removed would remove"; fi
+}
 main() {
+  local rc
   parse_args "$@"
   if (( HELP )); then usage; return 0; fi
   if [[ "$(id -u)" == 0 ]]; then
@@ -479,22 +667,17 @@ main() {
   OS="$(detect_os)" || OS=unknown
   setup_forbidden
   [[ -n "${HOME:-}" && -d "$HOME" ]] || { log_err "HOME is not set or is not a directory"; exit 1; }
+  if (( ARCHIVE_PRUNE )); then _archive_prune; exit $?; fi
   [[ -f "$MANIFEST_FILE" ]] || { log_err "manifest missing: $MANIFEST_FILE"; exit 1; }
   _assert_dest "$STATE_DIR" "" || exit 1
   if (( DOCTOR )); then _load_plan || exit 1; _doctor; exit $?; fi
   if (( ! APPLY )); then
     log_info "dry-run: no files will be written"
   fi
-  if (( APPLY && ! YES )); then
-    [[ -t 0 ]] || { log_err "not a TTY: pass --yes (or --dry-run)"; exit 2; }
-    local reply=""
-    print -n "Apply changes? [y/N] "
-    read -r reply || reply=""
-    [[ "$reply" == [yY] ]] || { log_err "aborted by user"; exit 1; }
-  fi
   (( APPLY )) && { _acquire_lock || exit 1; }
   [[ -d "$DOTFILES_DIR" ]] || { log_err "dotfiles repo missing: $DOTFILES_DIR"; return 1; }
-  install_dotfiles || exit 1
+  install_dotfiles; rc=$?
+  (( rc )) && exit $rc
   setup_tmux_plugins
   log_ok "bootstrap complete (v$VERSION)"
 }

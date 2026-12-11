@@ -881,7 +881,7 @@ test_archive_on_update() {
   _arch="$_home/.dotfiles_archive/$_today/.zsh/foo.conf"
   if [ -e "$_arch" ]; then fail "install created an archive copy"; return 1; fi
 
-  write_file "$_home/.zsh/foo.conf" 'user-edit-bytes' || return 1
+  write_file "$_repo/files/.zsh/foo.conf" 'repo-v2-bytes' || return 1
   invoke_install "$_home" "$_repo" --apply --yes
   if [ "$RC" -ne 0 ]; then fail "update apply exited $RC: $ERR"; return 1; fi
   if ! combined_output | grep -Eq 'archived \.zsh/foo\.conf'; then
@@ -891,12 +891,12 @@ test_archive_on_update() {
     fail "no update line: $(combined_output | tr '\n' ' ')"; return 1
   fi
   _old="$CASE_ROOT/expected.arch.old"
-  write_file "$_old" 'user-edit-bytes' || return 1
+  write_file "$_old" 'fixture:.zsh/foo.conf' || return 1
   if ! cmp -s "$_old" "$_arch"; then
     fail "archive does not hold the old content: $_arch"; return 1
   fi
   _new="$CASE_ROOT/expected.arch.new"
-  write_file "$_new" 'fixture:.zsh/foo.conf' || return 1
+  write_file "$_new" 'repo-v2-bytes' || return 1
   if ! cmp -s "$_new" "$_home/.zsh/foo.conf"; then
     fail "managed file not updated to repo content"; return 1
   fi
@@ -915,7 +915,7 @@ test_archive_on_update() {
   fi
 }
 
-# Two same-day updates of one path keep both archived versions.
+# Two same-day opt-in replacements of one path keep both archived versions.
 test_archive_same_day() {
   _home=$(new_home sameday) || return 1
   _repo="$CASE_ROOT/repo.sameday"
@@ -928,11 +928,11 @@ test_archive_same_day() {
   if [ "$RC" -ne 0 ]; then fail "install exited $RC: $ERR"; return 1; fi
 
   write_file "$_home/.zsh/foo.conf" 'edit-one' || return 1
-  invoke_install "$_home" "$_repo" --apply --yes
+  invoke_install "$_home" "$_repo" --apply --yes --overwrite-local
   if [ "$RC" -ne 0 ]; then fail "first update exited $RC: $ERR"; return 1; fi
 
   write_file "$_home/.zsh/foo.conf" 'edit-two' || return 1
-  invoke_install "$_home" "$_repo" --apply --yes
+  invoke_install "$_home" "$_repo" --apply --yes --overwrite-local
   if [ "$RC" -ne 0 ]; then fail "second update exited $RC: $ERR"; return 1; fi
 
   _one="$CASE_ROOT/expected.sameday.one"
@@ -944,6 +944,36 @@ test_archive_same_day() {
   fi
   if ! cmp -s "$_two" "$_dir/foo.conf.1"; then
     fail "second same-day archive missing or wrong: $_dir/foo.conf.1"; return 1
+  fi
+}
+
+# F2: a local edit with an unchanged repo source is held, archived, and kept.
+test_local_edit_same_source_holds() {
+  _home=$(new_home holdsame) || return 1
+  _repo="$CASE_ROOT/repo.holdsame"
+  new_repo "$_repo" "$BASE_MANIFEST
+.zsh/foo.conf" || return 1
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -ne 0 ]; then fail "install exited $RC: $ERR"; return 1; fi
+
+  write_file "$_home/.zsh/foo.conf" 'local-edit' || return 1
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -ne 0 ]; then fail "hold apply exited $RC: $ERR"; return 1; fi
+  if ! combined_output | grep -q 'kept local \.zsh/foo\.conf'; then
+    fail "local edit was not held: $(combined_output | tr '\n' ' ')"; return 1
+  fi
+  _exp="$CASE_ROOT/expected.holdsame"
+  write_file "$_exp" 'local-edit' || return 1
+  if ! cmp -s "$_exp" "$_home/.zsh/foo.conf"; then
+    fail "local edit was overwritten"; return 1
+  fi
+  _arch=$(find "$_home/.dotfiles_archive" -type f -name 'foo.conf*' | head -n1)
+  if [ -z "$_arch" ] || ! cmp -s "$_exp" "$_arch"; then
+    fail "local edit was not archived"; return 1
+  fi
+  _state="$_home/.local/state/dot/installed.manifest"
+  if ! grep -q $'\t''\.zsh/foo\.conf'$'\t''local$' "$_state"; then
+    fail "state line not local: $(grep foo "$_state")"; return 1
   fi
 }
 
@@ -1149,6 +1179,222 @@ test_state_trust() {
   fi
 }
 
+# F1: the plan header and per-file verbs print before any installed line.
+test_plan_before_apply() {
+  _home=$(new_home plan) || return 1
+  _repo="$CASE_ROOT/repo.plan"
+  new_repo "$_repo" "$BASE_MANIFEST
+.zsh/foo.conf" || return 1
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -ne 0 ]; then fail "apply exited $RC: $ERR"; return 1; fi
+  _out=$(combined_output)
+  if ! printf '%s\n' "$_out" | grep -Eq '^\[\*\] plan: [0-9]+ install, [0-9]+ adopt, [0-9]+ update, [0-9]+ conflict, [0-9]+ prune, [0-9]+ unchanged$'; then
+    fail "missing plan header: $(printf '%s' "$_out" | tr '\n' ' ')"
+    return 1
+  fi
+  if ! printf '%s\n' "$_out" | grep -Eq '^\[\*\]   install \.zsh/foo\.conf$'; then
+    fail "missing per-file plan line: $(printf '%s' "$_out" | tr '\n' ' ')"
+    return 1
+  fi
+  _plan_ln=$(printf '%s\n' "$_out" | grep -n '^\[\*\] plan:' | head -n1 | cut -d: -f1)
+  _inst_ln=$(printf '%s\n' "$_out" | grep -n '^\[+\] installed \.zsh/foo\.conf$' | head -n1 | cut -d: -f1)
+  if [ -z "$_plan_ln" ] || [ -z "$_inst_ln" ] || [ "$_plan_ln" -ge "$_inst_ln" ]; then
+    fail "plan not printed before installed line ($_plan_ln/$_inst_ln)"
+    return 1
+  fi
+}
+
+# F2: a locally edited managed file whose repo source also changed is kept;
+# the local bytes are archived and the state line records local.
+test_conflict_keeps_local() {
+  _home=$(new_home conflict) || return 1
+  _repo="$CASE_ROOT/repo.conflict"
+  new_repo "$_repo" "$BASE_MANIFEST
+.zsh/foo.conf" || return 1
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -ne 0 ]; then fail "install exited $RC: $ERR"; return 1; fi
+
+  write_file "$_home/.zsh/foo.conf" 'local-edit' || return 1
+  write_file "$_repo/files/.zsh/foo.conf" 'repo-v2' || return 1
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -ne 0 ]; then fail "conflict apply exited $RC: $ERR"; return 1; fi
+
+  _exp="$CASE_ROOT/expected.conflict.local"
+  write_file "$_exp" 'local-edit' || return 1
+  if ! cmp -s "$_exp" "$_home/.zsh/foo.conf"; then
+    fail "conflict clobbered the local file"; return 1
+  fi
+  _arch=$(find "$_home/.dotfiles_archive" -type f -name 'foo.conf*' | head -n1)
+  if [ -z "$_arch" ] || ! cmp -s "$_exp" "$_arch"; then
+    fail "conflict did not archive the local bytes"; return 1
+  fi
+  _state="$_home/.local/state/dot/installed.manifest"
+  if ! grep -q $'\t''\.zsh/foo\.conf'$'\t''local$' "$_state"; then
+    fail "state line does not record local: $(grep foo "$_state")"; return 1
+  fi
+
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -ne 0 ]; then fail "second apply exited $RC: $ERR"; return 1; fi
+  if ! cmp -s "$_exp" "$_home/.zsh/foo.conf"; then
+    fail "second apply clobbered the local file"; return 1
+  fi
+
+  invoke_install "$_home" "$_repo" doctor
+  if [ "$RC" -ne 0 ]; then fail "doctor exited $RC for a local override: $(combined_output | tr '\n' ' ')"; return 1; fi
+  if ! combined_output | grep -q 'doctor: local override \.zsh/foo\.conf'; then
+    fail "doctor did not report the local override: $(combined_output | tr '\n' ' ')"; return 1
+  fi
+}
+
+# F2: --overwrite-local replaces the local file and returns state to managed.
+test_overwrite_local_flag() {
+  _home=$(new_home overwrite) || return 1
+  _repo="$CASE_ROOT/repo.overwrite"
+  new_repo "$_repo" "$BASE_MANIFEST
+.zsh/foo.conf" || return 1
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -ne 0 ]; then fail "install exited $RC: $ERR"; return 1; fi
+
+  write_file "$_home/.zsh/foo.conf" 'local-edit' || return 1
+  write_file "$_repo/files/.zsh/foo.conf" 'repo-v2' || return 1
+  invoke_install "$_home" "$_repo" --apply --yes --overwrite-local
+  if [ "$RC" -ne 0 ]; then fail "overwrite apply exited $RC: $ERR"; return 1; fi
+
+  if ! cmp -s "$_repo/files/.zsh/foo.conf" "$_home/.zsh/foo.conf"; then
+    fail "--overwrite-local did not install the repo bytes"; return 1
+  fi
+  _state="$_home/.local/state/dot/installed.manifest"
+  if ! grep -q $'\t''\.zsh/foo\.conf$' "$_state"; then
+    fail "state not back to 2 fields: $(grep foo "$_state")"; return 1
+  fi
+}
+
+# F2: an existing unmanaged file at a manifest path is adopted (archived+overwritten).
+test_adoption_archives() {
+  _home=$(new_home adopt) || return 1
+  _repo="$CASE_ROOT/repo.adopt"
+  new_repo "$_repo" "$BASE_MANIFEST
+.zsh/foo.conf" || return 1
+  write_file "$_home/.zsh/foo.conf" 'preexisting' || return 1
+
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -ne 0 ]; then fail "adopt apply exited $RC: $ERR"; return 1; fi
+  if ! combined_output | grep -q 'adopted \.zsh/foo\.conf'; then
+    fail "no adopted line: $(combined_output | tr '\n' ' ')"; return 1
+  fi
+  if ! cmp -s "$_repo/files/.zsh/foo.conf" "$_home/.zsh/foo.conf"; then
+    fail "adopt did not install repo bytes"; return 1
+  fi
+  _exp="$CASE_ROOT/expected.adopt"
+  write_file "$_exp" 'preexisting' || return 1
+  _arch=$(find "$_home/.dotfiles_archive" -type f -name 'foo.conf*' | head -n1)
+  if [ -z "$_arch" ] || ! cmp -s "$_exp" "$_arch"; then
+    fail "adopt did not archive the pre-existing bytes"; return 1
+  fi
+}
+
+# F3: a manifest entry under a secret root is refused before any write.
+test_forbidden_secret_roots() {
+  _home=$(new_home forbidden) || return 1
+  _repo="$CASE_ROOT/repo.forbidden"
+  new_repo "$_repo" "$BASE_MANIFEST
+.ssh/config" || return 1
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -eq 0 ]; then fail ".ssh destination was accepted"; return 1; fi
+  if ! printf '%s\n' "$ERR" | strip_ansi | grep -Eq 'forbidden'; then
+    fail "no forbidden-root error: $ERR"; return 1
+  fi
+  if [ -e "$_home/.ssh/config" ]; then
+    fail "secret-root file was written"; return 1
+  fi
+}
+
+# F4: a FIFO at a managed path is refused and left in place.
+test_nonregular_dest_refused() {
+  _home=$(new_home fifo) || return 1
+  _repo="$CASE_ROOT/repo.fifo"
+  new_repo "$_repo" "$BASE_MANIFEST
+.zsh/foo.conf" || return 1
+  mkdir -p "$_home/.zsh" || return 1
+  mkfifo "$_home/.zsh/foo.conf" || return 1
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -eq 0 ]; then fail "FIFO destination was accepted"; return 1; fi
+  if ! printf '%s\n' "$ERR" | strip_ansi | grep -Eq 'not a regular file or symlink'; then
+    fail "no non-regular refusal: $ERR"; return 1
+  fi
+  if [ ! -p "$_home/.zsh/foo.conf" ]; then
+    fail "FIFO was removed or replaced"; return 1
+  fi
+}
+
+# F5/F6: update writes index.tsv and run.log; identical old bytes reuse the copy.
+test_archive_index_and_dedupe() {
+  _home=$(new_home index) || return 1
+  _repo="$CASE_ROOT/repo.index"
+  new_repo "$_repo" "$BASE_MANIFEST
+.zsh/foo.conf" || return 1
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -ne 0 ]; then fail "install exited $RC: $ERR"; return 1; fi
+
+  write_file "$_repo/files/.zsh/foo.conf" 'repo-v2' || return 1
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -ne 0 ]; then fail "update exited $RC: $ERR"; return 1; fi
+  _today=$(date +%F)
+  _index="$_home/.dotfiles_archive/index.tsv"
+  _runlog="$_home/.dotfiles_archive/$_today/run.log"
+  if [ ! -f "$_index" ] || [ ! -f "$_runlog" ]; then
+    fail "index.tsv or run.log missing"; return 1
+  fi
+  if ! grep -q 'update' "$_index"; then
+    fail "index has no update row: $(cat "$_index" | tr '\n' ' ')"; return 1
+  fi
+
+  _before=$(find "$_home/.dotfiles_archive" -type f -name 'foo.conf*' | wc -l | tr -d ' ')
+  write_file "$_home/.zsh/foo.conf" 'fixture:.zsh/foo.conf' || return 1
+  invoke_install "$_home" "$_repo" --apply --yes
+  if [ "$RC" -ne 0 ]; then fail "dedupe apply exited $RC: $ERR"; return 1; fi
+  if ! combined_output | grep -q 'already archived \.zsh/foo\.conf'; then
+    fail "no dedupe reuse line: $(combined_output | tr '\n' ' ')"; return 1
+  fi
+  _after=$(find "$_home/.dotfiles_archive" -type f -name 'foo.conf*' | wc -l | tr -d ' ')
+  if [ "$_before" != "$_after" ]; then
+    fail "dedupe added an archive copy ($_before -> $_after)"; return 1
+  fi
+}
+
+# F6: archive-prune is dry-run by default, removes only old dated dirs on apply,
+# and never touches today's dir or a non-date dir.
+test_archive_prune() {
+  _home=$(new_home archprune) || return 1
+  _repo="$CASE_ROOT/repo.archprune"
+  new_repo "$_repo" "$BASE_MANIFEST" || return 1
+  _root="$_home/.dotfiles_archive"
+  _today=$(date +%F)
+  mkdir -p "$_root/2020-01-01/.zsh" "$_root/not-a-date" "$_root/$_today" || return 1
+  touch -t 202001010000 "$_root/2020-01-01" "$_root/not-a-date" "$_root/$_today" || return 1
+
+  invoke_install "$_home" "$_repo" archive-prune --older-than 30
+  if [ "$RC" -ne 0 ]; then fail "dry-run prune exited $RC: $ERR"; return 1; fi
+  if [ ! -d "$_root/2020-01-01" ]; then
+    fail "dry-run removed an archive dir"; return 1
+  fi
+  if ! combined_output | grep -q 'would remove .*2020-01-01'; then
+    fail "no would-remove line: $(combined_output | tr '\n' ' ')"; return 1
+  fi
+
+  invoke_install "$_home" "$_repo" archive-prune --older-than 30 --apply --yes
+  if [ "$RC" -ne 0 ]; then fail "apply prune exited $RC: $ERR"; return 1; fi
+  if [ -e "$_root/2020-01-01" ]; then
+    fail "apply did not remove the old dated dir"; return 1
+  fi
+  if [ ! -d "$_root/not-a-date" ]; then
+    fail "non-date dir was removed"; return 1
+  fi
+  if [ ! -d "$_root/$_today" ]; then
+    fail "today's dir was removed"; return 1
+  fi
+}
+
 run_test() {
   _name=$1
   CASE_ROOT=$(mktemp -d "$TMP_ROOT/case.XXXXXX") || {
@@ -1264,6 +1510,7 @@ run_test test_real_repo
 run_test test_mount_parsing
 run_test test_archive_on_update
 run_test test_archive_same_day
+run_test test_local_edit_same_source_holds
 run_test test_dry_run_no_archive
 run_test test_script_os_filter
 run_test test_personal_gate
@@ -1271,6 +1518,14 @@ run_test test_env_required
 run_test test_env_fail_closed
 run_test test_env_seed
 run_test test_state_trust
+run_test test_plan_before_apply
+run_test test_conflict_keeps_local
+run_test test_overwrite_local_flag
+run_test test_adoption_archives
+run_test test_forbidden_secret_roots
+run_test test_nonregular_dest_refused
+run_test test_archive_index_and_dedupe
+run_test test_archive_prune
 run_test test_new_scripts_syntax
 run_test test_ensure_repo_converges
 run_test test_tmux_config_parses
